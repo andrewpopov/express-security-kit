@@ -7,7 +7,7 @@ what it explicitly does **not**.
 
 > For the broader **practices** — how to run a security review, the
 > recurring design rulings, and the verification discipline — see
-> [`docs/security-practices.md`](docs/security-practices.md).
+> [`docs/guides/security-practices.md`](docs/guides/security-practices.md).
 
 ## Pillar-by-pillar
 

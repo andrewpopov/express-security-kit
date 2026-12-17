@@ -1,3 +1,7 @@
+---
+summary: How to replace hand-rolled rate limiting, API key, signing, audit and helmet code with the kit's modules, and the two gotchas on a first pass
+kind: guide
+---
 # Migrating hand-rolled security code to the kit
 
 A mapping from common hand-rolled patterns to the kit's modules, plus the two

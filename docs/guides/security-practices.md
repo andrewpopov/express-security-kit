@@ -1,8 +1,12 @@
+---
+summary: "Practices for security work in services that use this kit: the review method, recurring design rulings and verification discipline"
+kind: guide
+---
 # Security engineering practices
 
 Practices for doing security work in services that consume this kit — the
 review method, recurring design rulings, and verification discipline. This is
-the **how**; it complements [`SECURITY.md`](../SECURITY.md), which documents
+the **how**; it complements [`SECURITY.md`](../../SECURITY.md), which documents
 this kit's **machinery**.
 
 Distilled from a security-assurance program on a production app: a threat-model

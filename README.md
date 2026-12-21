@@ -963,6 +963,139 @@ interface SecurityContext {
 Importing this package augments Express's `Request` with an optional
 `securityContext?: SecurityContext`.
 
+## API
+
+Every runtime export of every `package.json` `exports` entry, from source. Module sections above hold the recipes; this section is the lookup table. "Never throws" means the function catches internally and fails open or closed as stated. Unless marked, a config field is optional.
+
+| Entry | Source | Notes |
+|---|---|---|
+| `.` | `src/index.ts` | Express-pinned: `Request` is Express's. Loads the `Request` augmentation |
+| `./core` | `src/core/index.ts` | Framework-agnostic, generic `Req extends SecurityRequest`. No `express`, `fastify`, `cors` or `ioredis` import (guard: `npm run check:core-agnostic`) |
+| `./redis-store` | `src/core/rate-limit/redis-store.ts` | Optional peer `ioredis`; never reachable from `.` or `./core` |
+| `./nonce-redis` | `src/core/signing/nonce-redis.ts` | Same, for replay nonces |
+| `./cors` | `src/core/cors/policy.ts` | Origin policy, no `cors` dependency |
+| `./express/cors` | `src/express/cors/corsOptions.ts` | Needs optional peer `cors`; `corsOptions` is deliberately not on `.` |
+| `./webhook` | `src/core/webhook/verify.ts` | Framework-agnostic webhook signature check |
+| `./express/webhook` | `src/express/webhook/createWebhookVerifier.ts` | Express middleware around `./webhook` |
+| `./fastify` | `src/fastify/index.ts` | Fastify adapters; optional peer `fastify` |
+
+### `.` (root)
+
+**Helmet.**
+- `createHelmetMiddleware(config: HelmetPresetConfig = {}): RequestHandler`: strict CSP base (`default-src 'self'`, object/frame `'none'`, base-uri/form-action `'self'`) plus helmet defaults. `csp` adds sources, `allowUnsafeInlineStyles` (default `false`) adds `'unsafe-inline'` to `style-src` only, `hstsMaxAge` defaults to 31 536 000 s, `overrides` (raw helmet options) are deep-merged last and win; arrays and primitives replace.
+- Types: `HelmetPresetConfig` (`csp`, `allowUnsafeInlineStyles`, `hstsMaxAge`, `overrides`), `HelmetCspConfig` (extra CSP sources per directive).
+
+**Rate limiting.**
+- `createRateLimiter(config: RateLimiterConfig | RateLimiterConfig[]): RequestHandler`: an array is a tier list, each tier checked in order. `algorithm` defaults to `'fixed'`, `headers` to `true`, `store` to a shared `MemoryRateLimitStore`, default message `Too many requests. Please retry later.`, default key generator `defaultKeyGenerator`. A store error fails open (the request proceeds).
+- `MemoryRateLimitStore` (`new MemoryRateLimitStore(options: MemoryRateLimitStoreOptions = {})`): in-process `RateLimitStore`; `size` getter. `cleanupIntervalMs` defaults to 60 000, `maxTrackedKeys` to 100 000 (drops oldest), `now` to `Date.now`. Methods `hit(key, windowMs, now)`, `reset(key, windowMs?)`, `decrement(key, windowMs?, now?)`, `stop()`, `dispose()` (same as `stop()`).
+- `ipKey(req)`: `ip:<req.ip>`, or `ip:unknown`.
+- `verifiedIdentityKey(req)`: `user:<securityContext.principalId>` when set, else `ipKey(req)`. `defaultKeyGenerator` is the same function.
+- `ipKeyResolved(options?: ClientIpResolutionOptions)` and `verifiedIdentityKeyResolved(options?)`: the same keys, using `resolveClientIp` instead of `req.ip`; `unknown` when it resolves to `''`.
+- `decodedJwtKey(opts?: DecodedJwtKeyOptions)`: decodes (does not verify) the bearer JWT and keys on a claim. Defaults: `claim` `'sub'`, `header` `'authorization'`, `prefix` `'user'`, `fallback` `ipKey`. Never throws; any bad token uses the fallback. Use only behind a per-IP tier.
+- `hmacBodyFieldKey(opts: HmacBodyFieldKeyOptions)`: key `<prefix>:<hex HMAC-SHA256(secret, canonicalize(body[field]))>`; a missing, empty or non-string field uses `fallback`. `prefix` defaults to `'acct'`, `canonicalize` to identity, `fallback` to `ipKey`. Throws at construction `hmacBodyFieldKey: a non-empty \`secret\` is required` or `hmacBodyFieldKey: a non-empty \`field\` is required`. Never throws per request.
+- Types: `RateLimiterConfig`, `RateLimitAlgorithm` (`'fixed'` or `'sliding'`), `RateLimitOverride` (`windowMs`, `max`; from `securityContext.rateLimitOverride`), `RateLimitRejection`, `RateLimiterLogger`, `KeyGenerator`, `RateLimitStore` (`hit`, `reset`, `decrement`), `HitResult` (`current`, `previous`, `resetAt`), `MemoryRateLimitStoreOptions`, `ClientIpResolutionOptions`, `DecodedJwtKeyOptions`, `HmacBodyFieldKeyOptions`.
+
+**Client IP.**
+- `resolveClientIp(req, options: ClientIpResolutionOptions = {}): string`: trust order is the peer gate (`trustedPeers`), then `Cf-Connecting-Ip` (`trustCloudflare`), then the last `X-Forwarded-For` hop (`trustXff`), then a User-Agent fingerprint (`uaFallback`), then the socket peer (only with `trustedPeers`), then `req.ip`. All four options default to off. Never throws; returns `''` when nothing resolves.
+- `normalizeIp(ip: string | undefined | null): string`: trims, lowercases, strips `::ffff:`, maps `::1` to `127.0.0.1`; `''` for a non-string.
+
+**API-key auth.**
+- `createApiKeyAuth(config: ApiKeyAuthConfig): RequestHandler`: sets `req.securityContext` on success. `headerName` defaults to `authorization` (parsed as `Bearer <key>`), `hasher` to `sha256Hasher()`, failure status to 401 (403 for `ip_denied`), infrastructure failures to `errorStatus` (503). Throws at construction `createApiKeyAuth: <reason>` when neither `rawAuthenticator` nor `lookup` is set; supplying both warns once and does not throw.
+- `verifyApiKey(config, req): Promise<ApiKeyVerifyOutcome>`: the check without the response. Never throws; an invalid config returns `reason: 'error'`.
+- `requireScope(predicate: ScopePredicate, opts: RequireScopeOptions = {}): RequestHandler`: runs a synchronous predicate on `req.securityContext`; only the literal `true` proceeds. `false`, any non-`true` value, a thrown predicate and a returned thenable all send 403 (the thenable is also logged as misuse and never awaited).
+- `sha256Hasher(): KeyHasher`: hex SHA-256 of the raw key.
+- `scopedHmacHasher(secret: string, scope: string): KeyHasher`: hex HMAC-SHA256 with key `${secret}:${scope}`.
+- `timingSafeEqualHex(a: string, b: string): boolean`: constant-time compare; length mismatch returns `false`; never throws.
+- `createCanonicalRawAuthenticator(options: CreateCanonicalRawAuthenticatorOptions): RawApiKeyAuthenticator<Request>`: parses `<prefix><keyId>.<secret>`, looks up by `findByKeyId`, compares `hasher(secret)` in constant time. An unknown keyId does the same hash and compare work against a dummy hash. Reasons: `not_found`, `malformed`, `hash_mismatch`, `unavailable` (lookup or hasher threw). Throws `createCanonicalRawAuthenticator requires a non-empty prefix`. `hasher` defaults to `sha256Hasher()`.
+- `generateApiKey(options: GenerateApiKeyOptions): ApiKeyMaterial`: synchronous mint of `${prefix}${keyId}.${secret}`. `keyIdBytes` defaults to 8 (hex), `secretBytes` to 32 (base64url), `hasher` to `sha256Hasher()`. Store `hash` and `keyId`; show `raw` once. Throws `generateApiKey requires a non-empty prefix`.
+- `parseApiKey(raw: string, prefix: string): ParsedApiKey | null`: `{ keyId, secret }` or `null`; never throws.
+- `maskApiKey(material): string`: `${prefix}${keyId}...${last4}`. Throws `TypeError` `maskApiKey expects ApiKeyMaterial ({ prefix, keyId, last4 }), not a raw key string` when given a string.
+- `rotateApiKey(store: ApiKeyStore, oldKeyId: string, options: GenerateApiKeyOptions): Promise<ApiKeyMaterial>`: mints, inserts, then revokes `oldKeyId`; atomic through `store.transaction` when the store has it, else insert-then-revoke (both keys briefly valid, never neither).
+- `createThrottledTouchLastUsed(store, options: ThrottledTouchLastUsedOptions = {}): (keyId: string) => void`: fire-and-forget `store.touchLastUsed`, at most one write per `keyId` per `minIntervalMs` (default 60 000, extra calls dropped); a rejection goes to `onError(keyId, err)`. `now` defaults to `Date.now`. Never throws.
+- Types: `ApiKeyAuthConfig`, `ApiKeyVerifyOutcome`, `ApiKeyRecord`, `KeyHasher`, `RawApiKeyAuthenticator`, `RawApiKeyAuthentication`, `ApiKeyStaticKey`, `ApiKeyFailureReason`, `ApiKeyAuthLogger`, `ApiKeyErrorResponse`, `ScopePredicate`, `RequireScopeOptions`, `RequireScopeLogger`, `CanonicalApiKeyRecord`, `CreateCanonicalRawAuthenticatorOptions`, `ApiKeyMaterial`, `GenerateApiKeyOptions`, `ParsedApiKey`, `ApiKeyStore`, `ApiKeyStoreRecord`, `ApiKeyInsertInput`, `ThrottledTouchLastUsedOptions`.
+
+**Request signing and replay protection.**
+- `createRequestSigningVerifier(config: RequestSigningVerifierConfig): RequestHandler`: fails closed with a generic 401; the reason goes only to `onFailure`. `maxSkewSeconds` defaults to 300, clamped to [30, 900]. `headerNames` default `x-timestamp`, `x-nonce`, `x-signature`. `nonceFormat` defaults to `/^[A-Za-z0-9:_-]{8,128}$/`. `nonceScope` defaults to `ctx.keyId ?? ctx.principalId ?? 'global'`. `requireRawBody` defaults to `false`; `true` fails closed `no_raw_body` for a body-bearing method without `req.rawBody`. `nonceStore` is required and read fresh on every request. The nonce is consumed only after the signature is proven.
+- `signRequest(input: SignRequestInput): SignedRequest`: client helper; returns `signature` (64-char lowercase hex HMAC-SHA256 of the canonical string) and the headers `X-Timestamp`, `X-Nonce`, `X-Signature`.
+- `buildCanonicalString(input: CanonicalStringInput): string`: the signed string; GET and HEAD hash an empty body. Throws `Invalid canonical field: <field> must not contain CR/LF` for `method`, `url` or `nonce`.
+- `sha256Hex(input: string): string`.
+- `MemoryNonceStore` (`new MemoryNonceStore(options: MemoryNonceStoreOptions = {})`): `consume(scope, nonce, ttlMs): Promise<'ok' | 'replay'>`, `stop()`, `dispose()`, `size` getter. `cleanupIntervalMs` defaults to 60 000, `maxTrackedNonces` to 100 000, `now` to `Date.now`. Throws `MemoryNonceStore: maxTrackedNonces must be a positive integer` at construction and `MemoryNonceStore capacity exceeded (all tracked nonces live)` from `consume` when full of live nonces (the verifier turns this into a 401).
+- Types: `RequestSigningVerifierConfig`, `SigningFailureReason`, `SigningLogger`, `SigningHeaderNames`, `SecretResolver` (`(req, ctx)`), `CanonicalStringInput`, `SignRequestInput`, `SignedRequest`, `NonceStore`, `MemoryNonceStoreOptions`.
+
+**Audit.**
+- `AuditBuffer` (`new AuditBuffer(config: AuditBufferConfig)`): `record(event)` never throws or blocks; `flush(): Promise<void>` coalesces and never throws; `close(): Promise<void>` stops the timer, drains, retries up to `closeMaxRetries`, never rejects; `stop()` (stops the timer, no flush), `dispose()` (same), `size` getter (queued events). Defaults: `maxBufferSize` 100, `flushIntervalMs` 5000 (`<= 0` disables the timer), `maxQueueSize` 10 000 (drops oldest, counted via `onDropped`), `closeMaxRetries` 3. Throws `AuditBuffer: maxBufferSize must be a positive number` (same for `maxQueueSize`). After `close()`, `record` drops silently.
+- `ConsoleAuditSink` (`new ConsoleAuditSink(logger: ConsoleAuditSinkLogger = { log: (line) => console.log(line) })`): `write(events)` logs one JSON line per event; an unserializable event (circular `meta`) gets a minimal fallback line, and one bad event never fails the batch.
+- `buildAuditEvent(req: Request, input: BuildAuditEventInput, options?: BuildAuditEventOptions): AuditEvent`: returns `{ timestamp (ISO from now()), id, action, outcome }` plus `principalType`, `principalId`, `keyId` from `req.securityContext`, `ip`, `method`, `path` (`originalUrl`, else `path`) from the request, and `reason`, `correlationId`, `meta` from `input` when set. `now` defaults to `Date.now` and `id` to `randomUUID`; a throwing id generator omits the id. Never throws, even on a hostile request.
+- `auditFailureHook(buffer, action, outcome = 'deny', options?)`: returns `(req, reason) => void`; for `onFailure`.
+- `auditRateLimitHook(buffer, action, options?)`: returns `(req, key) => void`; for the limiter's rejection hook.
+- `auditDeniedHook(buffer, action, options?)`: returns `(req) => void`; for scope or ACL denials. All three hooks never throw.
+- Types: `AuditEvent`, `AuditSink` (`write(events)`), `AuditBufferConfig`, `AuditLogger`, `BuildAuditEventInput`, `BuildAuditEventOptions`, `AuditHookOptions`, `ConsoleAuditSinkLogger`.
+
+**Webhooks.**
+- `verifyWebhookSignature(input: WebhookVerifyInput): Promise<WebhookVerifyOutcome>`: `{ ok: true }` or `{ ok: false, reason }`. Schemes `hmac-sha256` (default header `x-hub-signature-256`, prefix `sha256=`) and `ed25519` (default header `x-signature-ed25519`). `rawBody` of `undefined` is `missing_body`, distinct from an empty body. Reasons: `missing_secret`, `missing_public_key`, `missing_signature`, `bad_signature`, `missing_body`, `missing_timestamp`, `invalid_timestamp`, `stale_timestamp`, `missing_replay_id`, `replay`, `store_unavailable`, `invalid_config`.
+- `createWebhookVerifier(config: WebhookVerifierConfig): RequestHandler`: fails closed. 503 for `missing_secret`, `missing_public_key`, `store_unavailable`, `invalid_config`; 401 for every other reason. The client body is generic (`UNAUTHORIZED` or `SERVICE_UNAVAILABLE`); the reason goes only to `onFailure`. `rawBody` defaults to `req.rawBody`; without raw-body capture every request fails `missing_body`.
+- Types: `WebhookHeaders`, `HeaderReader`, `ReplayIdFromVerifiedBody`, `ReplayConfig`, `HmacSha256Config`, `Ed25519TimestampConfig`, `Ed25519Config`, `WebhookVerifyConfig`, `WebhookVerifyInput`, `WebhookVerifyReason`, `WebhookVerifyOutcome`, `PublicKeyResolver`, `WebhookSecretResolver` (the webhook `SecretResolver`, renamed on the root because `SecretResolver` is the signing one), `WebhookVerifierLogger`, `WebhookVerifierExpressConfig`, `WebhookVerifierConfig`.
+
+**CORS policy.**
+- `resolveCorsPolicy(config: CorsPolicyConfig): CorsPolicy`: merges `origins`, `originsCsv` and (outside production) `devDefaults` into a frozen allowlist; `allowNoOrigin` defaults to `true`. Throws in production when the allowlist is empty (`resolveCorsPolicy: no CORS origins configured for production ...`) or an origin is not `https://` (`resolveCorsPolicy: CORS origin "<origin>" is not https:// ...`).
+- `normalizeOrigin(value: string): string | null`: `new URL(value).origin`; `''` gives `null`; `'null'` stays `'null'`. Throws `Invalid CORS origin "<value>": opaque-origin scheme ...` for `data:`, `file:`, `javascript:` and the like.
+- Types: `CorsPolicyConfig`, `CorsPolicy`, `CorsRejectHook`.
+
+**Redaction.**
+- `redactUrl(url: string, options: RedactUrlOptions = {}): string`: replaces the values of query parameters named in `sensitiveParams` and the path segment right after any marker in `sensitiveSegments.afterSegments` (both matched case-insensitively, default `[]`) with `placeholder` (default `REDACTED`). Never throws; a non-string returns the placeholder.
+- `redactFields<T>(value: T, options: RedactFieldsOptions): T`: replaces the values of the exact-case key names in `fields` with `placeholder` (default `[REDACTED]`); `recurse` (default `true`) descends into nested objects and arrays. Fails closed on a hostile input.
+- Types: `RedactUrlOptions`, `RedactFieldsOptions`.
+
+**Other types.** `SecurityContext` (see "The `SecurityContext` type").
+
+### `./core`
+
+The same names as `.`, with generic request types, for non-Express hosts. It does not export `createHelmetMiddleware`, `createRateLimiter`, `createApiKeyAuth`, `requireScope`, `createRequestSigningVerifier`, `createWebhookVerifier`, `verifyWebhookSignature`, `resolveCorsPolicy`, `normalizeOrigin`, `resolveClientIp`, `ipKeyResolved` or `verifiedIdentityKeyResolved`. It adds:
+
+- `extractRawKey(req, headerName): { kind: 'absent' } | { kind: 'malformed' } | { kind: 'key', key }`: `authorization` is parsed as `Bearer <key>`; any other header is the trimmed value.
+- `buildDefaultContext(record: ApiKeyRecord): SecurityContext`: the context `createApiKeyAuth` sets (`principalType: 'apiKey'`, `principalId` and `keyId` from `record.id`, `scopes`, `rateLimitOverride`).
+- `describeApiKeyConfigError(config): string | null`: the construction-time config check; `null` when valid.
+- `createRateLimitCore(config: RateLimiterConfigCore<Req>): RateLimitCore<Req>`: the framework-free limiter. `evaluate(req): Promise<RateLimitOutcome<Req>>` never throws and fails open as a `skip` outcome; `store` is the store in use. A `buildResponseBody` that returns a thenable or a non-JSON value is logged and replaced by the default body.
+- `scheduleRefundOnFinish(res, onSettled, refundFlag, onHookError): void`: hooks the response so `onSettled(statusCode)` runs once it finishes; the adapters use it for `skipSuccessful`.
+- `createRequestSignatureVerifierCore(config: RequestSignatureVerifierConfigCore): RequestSignatureVerifierCore`: `verify(input)` never throws and fails closed.
+- Types: `SecurityRequest`, `SecurityContext`, `ApiKeyAuthConfigCore`, `KeyGeneratorCore`, `DecodedJwtKeyOptionsCore`, `HmacBodyFieldKeyOptionsCore`, `RateLimitCore`, `RateLimitOutcome`, `RateLimitDecision`, `RateLimitHeader`, `RateLimiterConfigCore`, `RateLimitRejectionCore`, `RefundableResponse`, `RequestSignatureVerifierCore`, `RequestSignatureVerifierConfigCore`, `RequestSignatureVerifyInput`, `RequestSignatureVerifyOutcome`, plus the shared types listed under `.`.
+
+### `./redis-store`
+
+- `RedisRateLimitStore` (`new RedisRateLimitStore(client: RedisLikeClient, options: RedisRateLimitStoreOptions = {})`): a `RateLimitStore` on Redis. The client needs `incr`, `decr`, `pexpire`, `get`, `del`; an optional `eval` makes `hit()` one atomic Lua call, without it `hit()` takes the non-atomic multi-call path. `keyPrefix` defaults to `esk:rl`; keys are `<keyPrefix>:<key>:<windowMs>:<windowIndex>`. Throws `RedisRateLimitStore: malformed eval result (...)` on an unexpected reply; the limiter treats that as a store error and fails open.
+- Types: `RedisLikeClient`, `RedisRateLimitStoreOptions`.
+
+### `./nonce-redis`
+
+- `RedisNonceStore` (`new RedisNonceStore(client: RedisLikeNonceClient)`): `consume(scope, nonce, ttlMs)` is a `SET NX PX`; `'ok'` on `OK`, `'replay'` on `null`. Throws `RedisNonceStore: ttlMs must be a finite positive integer (got <ttlMs>)` and `RedisNonceStore: unexpected SET reply (store unavailable/ambiguous): <reply>`; a rejected `client.set` propagates (the verifier fails closed, never `replay`).
+- Types: `RedisLikeNonceClient`.
+
+### `./cors`
+
+`resolveCorsPolicy`, `normalizeOrigin` and the types `CorsPolicy`, `CorsPolicyConfig`, `CorsRejectHook`, as under `.`.
+
+### `./express/cors`
+
+- `corsOptions(config: CorsOptionsConfig): CorsOptions`: builds `cors` package options from `resolveCorsPolicy`, so it throws what `resolveCorsPolicy` throws at construction. Defaults: `credentials` `true`, `methods` `GET POST PUT DELETE PATCH OPTIONS`, `optionsSuccessStatus` 200, `maxAge` 86400; `allowedHeaders` and `exposedHeaders` have default lists in `src/express/cors/corsOptions.ts`.
+- Types: `CorsOptionsConfig`.
+
+### `./webhook`
+
+`verifyWebhookSignature` and the webhook types (`WebhookHeaders`, `HeaderReader`, `ReplayIdFromVerifiedBody`, `ReplayConfig`, `HmacSha256Config`, `Ed25519TimestampConfig`, `Ed25519Config`, `WebhookVerifyConfig`, `WebhookVerifyInput`, `WebhookVerifyReason`, `WebhookVerifyOutcome`, `PublicKeyResolver`, `SecretResolver`) as under `.`. Here the webhook resolver keeps its own name, `SecretResolver`.
+
+### `./express/webhook`
+
+`createWebhookVerifier` and the types `WebhookVerifierConfig`, `WebhookVerifierExpressConfig`, `WebhookVerifierLogger`, as under `.`.
+
+### `./fastify`
+
+Importing it merges `securityContext` and `rawBody` onto `FastifyRequest`.
+
+- `createApiKeyAuth(config: FastifyApiKeyAuthConfig): (request, reply) => Promise<void>`: the Fastify form of the root function; throws `createApiKeyAuth: <reason>` for the same missing-credential-path config.
+- `createRateLimiter(config: FastifyRateLimiterConfig | FastifyRateLimiterConfig[]): (request, reply) => Promise<void>`: a `preHandler` over `createRateLimitCore`; a throwing store fails open, a decided rejection does not.
+- `corsOptions(config: CorsOptionsConfig): FastifyCorsOptions`: same defaults and throws as `./express/cors`.
+- Types: `FastifyApiKeyAuthConfig`, `FastifyRateLimiterConfig`, `FastifyKeyGenerator`, `FastifyRateLimitRejection`, `FastifyCorsOptions`, `CorsOptionsConfig`.
+
 ## Verify locally
 
 ```bash
